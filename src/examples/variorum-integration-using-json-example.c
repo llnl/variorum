@@ -137,7 +137,7 @@ void parse_json_power_obj(char *s, int num_sockets)
 	    }
 	    else
 	    {
-                printf("Neither GPU nor APU object not found! \n");
+                printf("Neither GPU nor APU object found! \n");
                 exit(0);
 	    }
 

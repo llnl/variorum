@@ -108,7 +108,7 @@ int main(int argc, char **argv)
     th_args.measure_all = false;
     th_args.power_with_util = false;
 
-    while ((opt = getopt(argc, argv, "ca:p:i:v:u")) != -1)
+    while ((opt = getopt(argc, argv, "ca:p:i:vu")) != -1)
     {
         switch (opt)
         {

@@ -157,47 +157,88 @@ void parse_json_power_obj(char *s, int num_sockets)
         if (num_gpus_per_socket > 0)
         {
             json_t *gpu_obj = json_object_get(socket_obj, "power_gpu_watts");
+            json_t *apu_obj = json_object_get(socket_obj, "power_apu_watts");
 
-            if (gpu_obj == NULL)
+            if (gpu_obj == NULL && apu_obj == NULL)
             {
-                printf("GPU object not found! \n");
+                printf("Neither GPU nor APU object found! \n");
                 exit(0);
             }
-            const char *key;
-            json_t *gpu_value;
-            char last_gpu_str[32];
+	    if ( gpu_obj != NULL)
+	    {
+                const char *key;
+                json_t *gpu_value;
+                char last_gpu_str[32];
 
-            json_object_foreach(gpu_obj, key, gpu_value)
-            {
-                //Determine last GPU, and check to add newline instead of comma.
-                sprintf(last_gpu_str, "GPU_%d", ((num_gpus_per_socket * num_sockets) - 1));
-                if (write_header == true)
+                json_object_foreach(gpu_obj, key, gpu_value)
                 {
+                    //Determine last GPU, and check to add newline instead of comma.
+                    sprintf(last_gpu_str, "GPU_%d", ((num_gpus_per_socket * num_sockets) - 1));
+                    if (write_header == true)
+                    {
+                        if (strcmp(last_gpu_str, key) == 0)
+                        {
+                            sprintf(temp_value_str, "%s Power (W)\n", key);
+                        }
+                        else
+                        {
+                            sprintf(temp_value_str, "%s Power (W),", key);
+                        }
+
+                        strcat(header_str, temp_value_str);
+
+                    }
                     if (strcmp(last_gpu_str, key) == 0)
                     {
-                        sprintf(temp_value_str, "%s Power (W)\n", key);
+                        sprintf(temp_value_str, "%0.2lf\n", json_real_value(gpu_value));
                     }
                     else
                     {
-                        sprintf(temp_value_str, "%s Power (W),", key);
+                        sprintf(temp_value_str, "%0.2lf,", json_real_value(gpu_value));
                     }
 
-                    strcat(header_str, temp_value_str);
-
+                    strcat(value_str, temp_value_str);
+                    //printf("Socket %d, %s Power: %0.2lf Watts\n", i, key, json_real_value(value));
                 }
-                if (strcmp(last_gpu_str, key) == 0)
-                {
-                    sprintf(temp_value_str, "%0.2lf\n", json_real_value(gpu_value));
-                }
-                else
-                {
-                    sprintf(temp_value_str, "%0.2lf,", json_real_value(gpu_value));
-                }
-
-                strcat(value_str, temp_value_str);
-                //printf("Socket %d, %s Power: %0.2lf Watts\n", i, key, json_real_value(value));
             }
-        }
+	    if ( apu_obj != NULL)
+	    {
+                const char *key;
+                json_t *apu_value;
+                char last_apu_str[32];
+
+                json_object_foreach(apu_obj, key, apu_value)
+                {
+                    //Determine last GPU, and check to add newline instead of comma.
+                    sprintf(last_apu_str, "APU_%d", ((num_gpus_per_socket * num_sockets) - 1));
+                    if (write_header == true)
+                    {
+                        if (strcmp(last_apu_str, key) == 0)
+                        {
+                            sprintf(temp_value_str, "%s Power (W)\n", key);
+                        }
+                        else
+                        {
+                            sprintf(temp_value_str, "%s Power (W),", key);
+                        }
+
+                        strcat(header_str, temp_value_str);
+
+                    }
+                    if (strcmp(last_apu_str, key) == 0)
+                    {
+                        sprintf(temp_value_str, "%0.2lf\n", json_real_value(apu_value));
+                    }
+                    else
+                    {
+                        sprintf(temp_value_str, "%0.2lf,", json_real_value(apu_value));
+                    }
+
+                    strcat(value_str, temp_value_str);
+                    //printf("Socket %d, %s Power: %0.2lf Watts\n", i, key, json_real_value(value));
+                }
+            }
+	}
 
         if ((i + 1) == num_sockets)
         {
