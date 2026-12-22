@@ -13,7 +13,7 @@
 #include <variorum_error.h>
 #include <variorum_timers.h>
 #include <sys/time.h>
-#include <e_smi/e_smi.h>
+#include <amd_smi/amdsmi.h>
 
 #ifdef LIBJUSTIFY_FOUND
 #include <cprintf.h>
@@ -26,43 +26,104 @@ static const double Q1 = 1.0;
 static const double Q10 = 1.0 / 1024.0;
 static const double UQ16 = 1.0 / 65536.0;
 
-// Helper function to initialize ESMI once per call
-static int init_esmi_if_needed(void)
+// Helper function to get the metrics table for a socket using AMDSMI
+// Note: Caller is responsible for calling amdsmi_init() and amdsmi_shut_down()
+static int get_socket_metrics_table(uint32_t socket_id, amdsmi_hsmp_metrics_table_t *mtbl)
 {
-    static int esmi_initialized = 0;
+    amdsmi_status_t ret;
+    uint32_t socket_count = 0;
+    amdsmi_socket_handle sockets[16];  // Support up to 16 sockets
+    uint32_t processor_count = 0;
+    amdsmi_processor_handle processors[16];  // Support up to 16 processors per socket
 
-    if (!esmi_initialized)
+    // Get socket count
+    ret = amdsmi_get_socket_handles(&socket_count, NULL);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
-        esmi_status_t ret = esmi_init();
-        if (ret != ESMI_SUCCESS)
-        {
-            variorum_error_handler("Could not initialize ESMI",
-                                   VARIORUM_ERROR_PLATFORM_ENV,
-                                   getenv("HOSTNAME"), __FILE__, __FUNCTION__,
-                                   __LINE__);
-            return -1;
-        }
-        esmi_initialized = 1;
+        variorum_error_handler("Could not get socket count",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+        return -1;
     }
-    return 0;
-}
 
-// Helper function to get the metrics table for a socket
-static int get_socket_metrics_table(uint32_t socket_id, struct hsmp_metric_table *mtbl)
-{
-    esmi_status_t ret = esmi_metrics_table_get(socket_id, mtbl);
-    if (ret != ESMI_SUCCESS)
+    // Check if socket_id is valid
+    if (socket_id >= socket_count || socket_count > 16)
     {
         char err_msg[256];
         snprintf(err_msg, sizeof(err_msg),
-                 "esmi_metrics_table_get failed for socket %u: %s",
-                 socket_id, esmi_get_err_msg(ret));
+                 "Invalid socket ID %u (socket count: %u)",
+                 socket_id, socket_count);
         variorum_error_handler(err_msg,
                                VARIORUM_ERROR_PLATFORM_ENV,
                                getenv("HOSTNAME"), __FILE__, __FUNCTION__,
                                __LINE__);
         return -1;
     }
+
+    // Get socket handles
+    ret = amdsmi_get_socket_handles(&socket_count, sockets);
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not get socket handles",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+        return -1;
+    }
+
+    // Get processor handles for the requested socket
+    ret = amdsmi_get_processor_handles(sockets[socket_id], &processor_count, NULL);
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not get processor count for socket",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+        return -1;
+    }
+
+    if (processor_count == 0 || processor_count > 16)
+    {
+        char err_msg[256];
+        snprintf(err_msg, sizeof(err_msg),
+                 "Invalid processor count %u for socket %u",
+                 processor_count, socket_id);
+        variorum_error_handler(err_msg,
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+        return -1;
+    }
+
+    ret = amdsmi_get_processor_handles(sockets[socket_id], &processor_count, processors);
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not get processor handles for socket",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+        return -1;
+    }
+
+    // Get HSMP metrics table using the first processor handle
+    // For MI300A, this should be the CPU processor handle
+    ret = amdsmi_get_hsmp_metrics_table(processors[0], mtbl);
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        char err_msg[256];
+        const char *err_str = NULL;
+        amdsmi_status_code_to_string(ret, &err_str);
+        snprintf(err_msg, sizeof(err_msg),
+                 "amdsmi_get_hsmp_metrics_table failed for socket %u: status=%d (%s)",
+                 socket_id, ret, err_str ? err_str : "unknown");
+        variorum_error_handler(err_msg,
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+        return -1;
+    }
+
     return 0;
 }
 
@@ -72,12 +133,19 @@ void get_energy_data_esmi(int chipid, int total_sockets, int verbose, FILE *outp
     static int init = 0;
     static struct timeval start;
     struct timeval now;
-    struct hsmp_metric_table mtbl;
+    amdsmi_hsmp_metrics_table_t mtbl;
+    amdsmi_status_t ret;
 
     gethostname(hostname, 1024);
 
-    if (init_esmi_if_needed() != 0)
+    // Initialize AMDSMI
+    ret = amdsmi_init(AMDSMI_INIT_AMD_APUS);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
+        variorum_error_handler("Could not initialize AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
         return;
     }
 
@@ -145,15 +213,32 @@ void get_energy_data_esmi(int chipid, int total_sockets, int verbose, FILE *outp
 #ifdef LIBJUSTIFY_FOUND
     cflush();
 #endif
+
+    // Shutdown AMDSMI
+    ret = amdsmi_shut_down();
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not shutdown AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+    }
 }
 
 void get_energy_json_esmi(int chipid, int total_sockets, json_t *output)
 {
     char socketID[16];
-    struct hsmp_metric_table mtbl;
+    amdsmi_hsmp_metrics_table_t mtbl;
+    amdsmi_status_t ret;
 
-    if (init_esmi_if_needed() != 0)
+    // Initialize AMDSMI
+    ret = amdsmi_init(AMDSMI_INIT_AMD_APUS);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
+        variorum_error_handler("Could not initialize AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
         return;
     }
 
@@ -198,6 +283,16 @@ void get_energy_json_esmi(int chipid, int total_sockets, json_t *output)
             json_object_set_new(output, "energy_node_joules", json_real(socket_energy));
         }
     }
+
+    // Shutdown AMDSMI
+    ret = amdsmi_shut_down();
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not shutdown AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+    }
 }
 
 void get_power_data_esmi(int chipid, int total_sockets, int verbose, FILE *output)
@@ -206,12 +301,19 @@ void get_power_data_esmi(int chipid, int total_sockets, int verbose, FILE *outpu
     static int init = 0;
     static struct timeval start;
     struct timeval now;
-    struct hsmp_metric_table mtbl;
+    amdsmi_hsmp_metrics_table_t mtbl;
+    amdsmi_status_t ret;
 
     gethostname(hostname, 1024);
 
-    if (init_esmi_if_needed() != 0)
+    // Initialize AMDSMI
+    ret = amdsmi_init(AMDSMI_INIT_AMD_APUS);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
+        variorum_error_handler("Could not initialize AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
         return;
     }
 
@@ -274,17 +376,34 @@ void get_power_data_esmi(int chipid, int total_sockets, int verbose, FILE *outpu
 #ifdef LIBJUSTIFY_FOUND
     cflush();
 #endif
+
+    // Shutdown AMDSMI
+    ret = amdsmi_shut_down();
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not shutdown AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+    }
 }
 
 void get_json_power_data_esmi(json_t *get_power_obj, int total_sockets)
 {
     int chipid;
     char socketID[24];
-    struct hsmp_metric_table mtbl;
+    amdsmi_hsmp_metrics_table_t mtbl;
     double total_apu_power = 0.0;
+    amdsmi_status_t ret;
 
-    if (init_esmi_if_needed() != 0)
+    // Initialize AMDSMI
+    ret = amdsmi_init(AMDSMI_INIT_AMD_APUS);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
+        variorum_error_handler("Could not initialize AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
         return;
     }
 
@@ -330,6 +449,16 @@ void get_json_power_data_esmi(json_t *get_power_obj, int total_sockets)
     {
         json_object_set_new(get_power_obj, "power_node_watts", json_real(total_apu_power));
     }
+
+    // Shutdown AMDSMI
+    ret = amdsmi_shut_down();
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not shutdown AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+    }
 }
 
 void get_thermals_data_esmi(int chipid, int total_sockets, int verbose, FILE *output)
@@ -338,12 +467,19 @@ void get_thermals_data_esmi(int chipid, int total_sockets, int verbose, FILE *ou
     static int init = 0;
     static struct timeval start;
     struct timeval now;
-    struct hsmp_metric_table mtbl;
+    amdsmi_hsmp_metrics_table_t mtbl;
+    amdsmi_status_t ret;
 
     gethostname(hostname, 1024);
 
-    if (init_esmi_if_needed() != 0)
+    // Initialize AMDSMI
+    ret = amdsmi_init(AMDSMI_INIT_AMD_APUS);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
+        variorum_error_handler("Could not initialize AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
         return;
     }
 
@@ -406,15 +542,32 @@ void get_thermals_data_esmi(int chipid, int total_sockets, int verbose, FILE *ou
 #ifdef LIBJUSTIFY_FOUND
     cflush();
 #endif
+
+    // Shutdown AMDSMI
+    ret = amdsmi_shut_down();
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not shutdown AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+    }
 }
 
 void get_thermals_json_esmi(int chipid, int total_sockets, json_t *output)
 {
     char socketid[12];
-    struct hsmp_metric_table mtbl;
+    amdsmi_hsmp_metrics_table_t mtbl;
+    amdsmi_status_t ret;
 
-    if (init_esmi_if_needed() != 0)
+    // Initialize AMDSMI
+    ret = amdsmi_init(AMDSMI_INIT_AMD_APUS);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
+        variorum_error_handler("Could not initialize AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
         return;
     }
 
@@ -442,6 +595,16 @@ void get_thermals_json_esmi(int chipid, int total_sockets, json_t *output)
         json_object_set_new(temp_obj, "max_hbm_temp_celsius",
                             json_real(mtbl.max_hbm_temperature * Q10));
     }
+
+    // Shutdown AMDSMI
+    ret = amdsmi_shut_down();
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not shutdown AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+    }
 }
 
 void get_clocks_data_esmi(int chipid, int total_sockets, int verbose, FILE *output)
@@ -450,12 +613,19 @@ void get_clocks_data_esmi(int chipid, int total_sockets, int verbose, FILE *outp
     static int init = 0;
     static struct timeval start;
     struct timeval now;
-    struct hsmp_metric_table mtbl;
+    amdsmi_hsmp_metrics_table_t mtbl;
+    amdsmi_status_t ret;
 
     gethostname(hostname, 1024);
 
-    if (init_esmi_if_needed() != 0)
+    // Initialize AMDSMI
+    ret = amdsmi_init(AMDSMI_INIT_AMD_APUS);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
+        variorum_error_handler("Could not initialize AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
         return;
     }
 
@@ -520,15 +690,32 @@ void get_clocks_data_esmi(int chipid, int total_sockets, int verbose, FILE *outp
 #ifdef LIBJUSTIFY_FOUND
     cflush();
 #endif
+
+    // Shutdown AMDSMI
+    ret = amdsmi_shut_down();
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not shutdown AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+    }
 }
 
 void get_clocks_json_esmi(int chipid, int total_sockets, json_t *output)
 {
     char socketid[12];
-    struct hsmp_metric_table mtbl;
+    amdsmi_hsmp_metrics_table_t mtbl;
+    amdsmi_status_t ret;
 
-    if (init_esmi_if_needed() != 0)
+    // Initialize AMDSMI
+    ret = amdsmi_init(AMDSMI_INIT_AMD_APUS);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
+        variorum_error_handler("Could not initialize AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
         return;
     }
 
@@ -570,6 +757,16 @@ void get_clocks_json_esmi(int chipid, int total_sockets, json_t *output)
                                 json_real(mtbl.gfxclk_frequency[i] * Q10));
         }
     }
+
+    // Shutdown AMDSMI
+    ret = amdsmi_shut_down();
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not shutdown AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+    }
 }
 
 void get_all_metrics_data_esmi(int chipid, int total_sockets, int verbose, FILE *output)
@@ -578,12 +775,19 @@ void get_all_metrics_data_esmi(int chipid, int total_sockets, int verbose, FILE 
     static int init = 0;
     static struct timeval start;
     struct timeval now;
-    struct hsmp_metric_table mtbl;
+    amdsmi_hsmp_metrics_table_t mtbl;
+    amdsmi_status_t ret;
 
     gethostname(hostname, 1024);
 
-    if (init_esmi_if_needed() != 0)
+    // Initialize AMDSMI
+    ret = amdsmi_init(AMDSMI_INIT_AMD_APUS);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
+        variorum_error_handler("Could not initialize AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
         return;
     }
 
@@ -655,15 +859,32 @@ void get_all_metrics_data_esmi(int chipid, int total_sockets, int verbose, FILE 
 #ifdef LIBJUSTIFY_FOUND
     cflush();
 #endif
+
+    // Shutdown AMDSMI
+    ret = amdsmi_shut_down();
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not shutdown AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
+    }
 }
 
 void get_all_metrics_json_esmi(int chipid, int total_sockets, json_t *output)
 {
     char socketid[12];
-    struct hsmp_metric_table mtbl;
+    amdsmi_hsmp_metrics_table_t mtbl;
+    amdsmi_status_t ret;
 
-    if (init_esmi_if_needed() != 0)
+    // Initialize AMDSMI
+    ret = amdsmi_init(AMDSMI_INIT_AMD_APUS);
+    if (ret != AMDSMI_STATUS_SUCCESS)
     {
+        variorum_error_handler("Could not initialize AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
         return;
     }
 
@@ -735,5 +956,15 @@ void get_all_metrics_json_esmi(int chipid, int total_sockets, json_t *output)
         json_object_set_new(activity_obj, "socket_c0_residency", json_real(mtbl.socket_c0_residency * Q10));
         json_object_set_new(activity_obj, "socket_gfx_busy", json_real(mtbl.socket_gfx_busy * Q10));
         json_object_set_new(activity_obj, "dram_bandwidth_utilization", json_real(mtbl.dram_bandwidth_utilization * Q10));
+    }
+
+    // Shutdown AMDSMI
+    ret = amdsmi_shut_down();
+    if (ret != AMDSMI_STATUS_SUCCESS)
+    {
+        variorum_error_handler("Could not shutdown AMDSMI",
+                               VARIORUM_ERROR_PLATFORM_ENV,
+                               getenv("HOSTNAME"), __FILE__, __FUNCTION__,
+                               __LINE__);
     }
 }

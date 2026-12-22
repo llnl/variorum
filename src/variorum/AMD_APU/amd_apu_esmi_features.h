@@ -9,8 +9,10 @@
 #include <stdio.h>
 #include <jansson.h>
 
-// ESMI-based monitoring functions using esmi_metrics_table_get() interface
-// These are test/development APIs to compare with the amdsmi_*() interface
+// HSMP metrics table monitoring via AMDSMI
+// These functions provide access to the comprehensive HSMP metrics table
+// for validation and detailed component-level (CCD/XCD/AID/HBM) monitoring.
+// Function names retain "_esmi" suffix for API compatibility, but now use AMDSMI internally.
 
 // Energy monitoring via ESMI metrics table
 void get_energy_data_esmi(

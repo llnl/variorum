@@ -16,8 +16,6 @@ if(VARIORUM_WITH_AMD_GPU)
 endif()
 if(VARIORUM_WITH_AMD_APU)
     include(CMake/thirdparty/FindAMDSMI.cmake)
-    # Adding esmi setup for testing with amdsmi. To be removed later.
-    include(CMake/thirdparty/Setupesmi.cmake)
 endif()
 if(VARIORUM_WITH_INTEL_GPU)
     include(CMake/thirdparty/FindAPMIDG.cmake)

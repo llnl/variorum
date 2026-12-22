@@ -17,6 +17,9 @@ set(variorum_amd_apu_sources
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${variorum_includes})
 
+# Enable ESMI/CPU features in AMDSMI library (required for HSMP metrics table)
+add_definitions(-DENABLE_ESMI_LIB)
+
 add_library(variorum_amd_apu OBJECT
             ${variorum_amd_apu_sources}
             ${variorum_amd_apu_headers})
